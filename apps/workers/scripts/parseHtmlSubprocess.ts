@@ -1,101 +1,25 @@
 import { readFile } from "node:fs/promises";
-
-import { HttpProxyAgent } from "http-proxy-agent";
-import { HttpsProxyAgent } from "https-proxy-agent";
-import metascraper from "metascraper";
-import metascraperAmazon from "metascraper-amazon";
-import metascraperAuthor from "metascraper-author";
-import metascraperDate from "metascraper-date";
-import metascraperDescription from "metascraper-description";
-import metascraperImage from "metascraper-image";
-import metascraperPublisher from "metascraper-publisher";
-import metascraperTitle from "metascraper-title";
-import metascraperUrl from "metascraper-url";
-import metascraperX from "metascraper-x";
-import metascraperYoutube from "metascraper-youtube";
 import winston from "winston";
 
-import serverConfig from "@karakeep/shared/config";
 import logger from "@karakeep/shared/logger";
 
-import metascraperAmazonImproved from "../metascraper-plugins/metascraper-amazon-improved";
-import metascraperReddit from "../metascraper-plugins/metascraper-reddit";
-import metascraperSafeFavicon from "../metascraper-plugins/metascraper-safe-favicon";
-import { getRandomProxy } from "../network";
+import {
+  isValidMetadataValue,
+  normalizeMetadata,
+} from "../workers/utils/html/htmlMetadata";
+import { preprocessHtmlForMetadata } from "../workers/utils/html/htmlPreprocess";
+import { buildMetascraperParser } from "../workers/utils/html/metascraperParser";
 import {
   parseSubprocessErrorSchema,
   parseSubprocessInputSchema,
   parseSubprocessOutputSchema,
-} from "../workers/utils/parseHtmlSubprocessIpc";
-import type { ReaderViewAssessment } from "../workers/utils/readerViewAssessment";
+} from "../workers/utils/html/parseHtmlSubprocessIpc";
+import type { ReaderViewAssessment } from "../workers/utils/html/readerViewAssessment";
+import { getSiteAdapters } from "../workers/utils/html/sites";
 
 // Redirect all log output to stderr so it doesn't interfere with the JSON protocol on stdout.
 logger.clear();
 logger.add(new winston.transports.Stream({ stream: process.stderr }));
-
-const metascraperParser = metascraper([
-  metascraperDate({
-    dateModified: true,
-    datePublished: true,
-  }),
-  metascraperAmazonImproved(),
-  metascraperAmazon(),
-  metascraperYoutube({
-    gotOpts: {
-      agent: {
-        http: serverConfig.proxy.httpProxy
-          ? new HttpProxyAgent(getRandomProxy(serverConfig.proxy.httpProxy))
-          : undefined,
-        https: serverConfig.proxy.httpsProxy
-          ? new HttpsProxyAgent(getRandomProxy(serverConfig.proxy.httpsProxy))
-          : undefined,
-      },
-    },
-  }),
-  metascraperReddit(),
-  metascraperAuthor(),
-  metascraperPublisher(),
-  metascraperTitle(),
-  metascraperDescription(),
-  metascraperX(),
-  metascraperImage(),
-  metascraperSafeFavicon(),
-  metascraperUrl(),
-]);
-
-const EMBEDDED_MEDIA_DATA_URI_PATTERN = /data:(?:audio|video)\/[^"'\s<>)]*/gi;
-
-/**
- * Full-page archives can contain large audio and video files embedded directly
- * in src attributes. Those payloads are useful in the stored archive, but they
- * are irrelevant to metadata and readable-content extraction and cause large
- * memory amplification when parsed into a DOM.
- *
- * Replace them only in the parser's in-memory copy. The original HTML file
- * remains untouched for full-page archival.
- */
-function replaceEmbeddedMediaDataUris(htmlContent: string): {
-  htmlContent: string;
-  replacedBytes: number;
-  replacementCount: number;
-} {
-  let replacedBytes = 0;
-  let replacementCount = 0;
-  const parserHtmlContent = htmlContent.replace(
-    EMBEDDED_MEDIA_DATA_URI_PATTERN,
-    (dataUri) => {
-      replacedBytes += dataUri.length;
-      replacementCount += 1;
-      return "about:blank";
-    },
-  );
-
-  return {
-    htmlContent: parserHtmlContent,
-    replacedBytes,
-    replacementCount,
-  };
-}
 
 async function main() {
   // Read all of stdin
@@ -107,26 +31,32 @@ async function main() {
     JSON.parse(Buffer.concat(chunks).toString()),
   );
   const { htmlPath, url, jobId, metadataOnly } = input;
-  const parserInput = replaceEmbeddedMediaDataUris(
-    await readFile(htmlPath, "utf8"),
-  );
-  if (parserInput.replacementCount > 0) {
+  const siteAdapters = getSiteAdapters(url);
+  const [{ htmlContent, replacementCount, replacedBytes }, metascraperParser] =
+    await Promise.all([
+      readFile(htmlPath, "utf8").then((rawHtml) =>
+        preprocessHtmlForMetadata(rawHtml),
+      ),
+      buildMetascraperParser(siteAdapters),
+    ]);
+  if (replacementCount > 0) {
     logger.info(
-      `[Crawler][${jobId}] Replaced ${parserInput.replacementCount} embedded audio/video data URIs (${parserInput.replacedBytes} bytes) before parsing.`,
+      `[Crawler][${jobId}] Replaced ${replacementCount} embedded audio/video data URIs (${replacedBytes} bytes) before parsing.`,
     );
   }
-  const { htmlContent } = parserInput;
 
   logger.info(
     `[Crawler][${jobId}] Will attempt to extract metadata from page ...`,
   );
 
   // Run metascraper
-  const meta = await metascraperParser({
+  const rawMeta = await metascraperParser({
     url,
     html: htmlContent,
     validateUrl: false,
+    validate: isValidMetadataValue,
   });
+  const meta = normalizeMetadata(rawMeta);
 
   logger.info(`[Crawler][${jobId}] Done extracting metadata from the page.`);
 
@@ -136,23 +66,42 @@ async function main() {
     // Loaded on demand: jsdom and Defuddle are slow to load, and metadata-only
     // runs don't need them.
     const { extractReadableContent, sanitizeProvidedContent } =
-      await import("../workers/utils/readableContent");
+      await import("../workers/utils/html/readableContent");
 
-    // Skip extraction if metascraper already provided readable content (e.g.
-    // the Reddit plugin).
-    if (meta.readableContentHtml) {
+    // A site adapter can provide the content itself (e.g. Reddit, from its
+    // API), which skips extraction. A failing adapter falls back to
+    // extraction.
+    let providedContent: string | null = null;
+    for (const adapter of siteAdapters) {
+      if (!adapter.provideContent) {
+        continue;
+      }
+      try {
+        providedContent = await adapter.provideContent(url);
+      } catch (e) {
+        logger.warn(
+          `[Crawler][${jobId}] The ${adapter.id} site adapter failed to provide content, falling back to extraction: ${e}`,
+        );
+      }
+      if (providedContent) {
+        break;
+      }
+    }
+    if (providedContent) {
       ({ readableContent, readerViewAssessment } = sanitizeProvidedContent(
-        meta.readableContentHtml,
+        providedContent,
         htmlContent,
         url,
+        { alreadyPreprocessed: true },
       ));
     } else {
       logger.info(
         `[Crawler][${jobId}] Will attempt to extract readable content ...`,
       );
       ({ readableContent, readerViewAssessment } = extractReadableContent(
-        meta.contentHtml ?? htmlContent,
+        htmlContent,
         url,
+        { alreadyPreprocessed: true },
       ));
       logger.info(`[Crawler][${jobId}] Done extracting readable content.`);
     }

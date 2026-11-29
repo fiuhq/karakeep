@@ -5,7 +5,9 @@ import type {
   ZReaderViewStatus,
 } from "@karakeep/shared/types/bookmarks";
 
-export const READER_VIEW_CLASSIFIER_VERSION = 3;
+import { isBareRootUrl } from "./url";
+
+export const READER_VIEW_CLASSIFIER_VERSION = 6;
 
 export interface ReaderViewAssessment {
   status: ZReaderViewStatus;
@@ -75,10 +77,7 @@ function hasSearchUrlSignal(url: string): boolean {
 
 function isRootUrl(url: string): boolean {
   try {
-    const parsed = new URL(url);
-    return (
-      (parsed.pathname === "/" || parsed.pathname === "") && !parsed.search
-    );
+    return isBareRootUrl(new URL(url));
   } catch {
     return false;
   }
@@ -103,6 +102,37 @@ export function unavailableReaderViewAssessment(): ReaderViewAssessment {
   };
 }
 
+/**
+ * Downgrades an assessment when the rendered page turned out to be a
+ * bot-protection or consent challenge page, so challenge pages are never
+ * stored as `readable`.
+ */
+export function applyChallengePageAssessment(
+  assessment: ReaderViewAssessment | null,
+  isChallengePage: boolean,
+): ReaderViewAssessment | null {
+  if (!assessment || !isChallengePage) {
+    return assessment;
+  }
+  const reasons: ZReaderViewReason[] = assessment.reasons.includes(
+    "challenge_page",
+  )
+    ? assessment.reasons
+    : [...assessment.reasons, "challenge_page"];
+  if (assessment.status === "unavailable") {
+    return {
+      ...assessment,
+      reasons,
+    };
+  }
+  return {
+    ...assessment,
+    status: "not_readable",
+    score: 0,
+    reasons,
+  };
+}
+
 export function assessReaderView(
   sourceDocument: Document,
   extractedDocument: Document,
@@ -113,7 +143,13 @@ export function assessReaderView(
   const extractedText = normalizedText(extractedDocument);
   const textLength = extractedText.length;
   const articleMetadata = hasArticleMetadata(sourceDocument);
-  const rootPage = isRootUrl(url) && !articleMetadata;
+  const controls = sourceDocument.querySelectorAll(
+    "button, input, select, textarea",
+  ).length;
+  const sourceParagraphs =
+    sourceDocument.querySelectorAll("p, pre, blockquote").length;
+  const controlHeavyPage = controls >= 3 && controls > sourceParagraphs;
+  const rootPage = isRootUrl(url) && (!articleMetadata || controlHeavyPage);
 
   if (articleMetadata) {
     score += 20;
@@ -142,9 +178,39 @@ export function assessReaderView(
     reasons.push("useful_content_length");
   }
 
-  const substantiveBlocks = [
+  const linkTextLength = [...extractedDocument.querySelectorAll("a")].reduce(
+    (total, link) => total + (link.textContent?.trim().length ?? 0),
+    0,
+  );
+  const linkDensity = linkTextLength / Math.max(textLength, 1);
+
+  let substantiveBlocks = [
     ...extractedDocument.querySelectorAll("p, pre, blockquote"),
   ].filter((node) => (node.textContent?.trim().length ?? 0) >= 80).length;
+  // Classic HTML essays separate paragraphs with `<br><br>` inside
+  // `<font>`/`<td>` rather than `<p>` elements. When the extracted HTML has no
+  // `<p>` tags and isn't a link-heavy index, count `<br><br>`-delimited prose
+  // chunks (excluding link text) as substantive blocks so long essays aren't
+  // misclassified as link collections.
+  if (
+    substantiveBlocks < 4 &&
+    linkDensity <= 0.2 &&
+    extractedDocument.querySelectorAll("p").length === 0
+  ) {
+    const bodyHtml = extractedDocument.body?.innerHTML ?? "";
+    const brChunks = bodyHtml.split(/<br\s*\/?>\s*<br\s*\/?>/i);
+    if (brChunks.length >= 2) {
+      const brBlocks = brChunks.filter(
+        (chunk) =>
+          chunk
+            .replace(/<a\b[^>]*>[\s\S]*?<\/a\s*>/gi, " ")
+            .replace(/<[^>]+>/g, " ")
+            .replace(/\s+/g, " ")
+            .trim().length >= 80,
+      ).length;
+      substantiveBlocks = Math.max(substantiveBlocks, brBlocks);
+    }
+  }
   const hasLongPreformattedBlock = [
     ...extractedDocument.querySelectorAll("pre"),
   ].some((node) => (node.textContent?.trim().length ?? 0) >= 300);
@@ -168,11 +234,6 @@ export function assessReaderView(
     reasons.push("long_preformatted_content");
   }
 
-  const linkTextLength = [...extractedDocument.querySelectorAll("a")].reduce(
-    (total, link) => total + (link.textContent?.trim().length ?? 0),
-    0,
-  );
-  const linkDensity = linkTextLength / Math.max(textLength, 1);
   if (linkDensity > 0.65) {
     score -= 35;
     reasons.push("very_high_link_density");
@@ -187,23 +248,24 @@ export function assessReaderView(
     reasons.push("low_link_density");
   }
 
-  const controls = sourceDocument.querySelectorAll(
-    "button, input, select, textarea",
-  ).length;
-  const sourceParagraphs =
-    sourceDocument.querySelectorAll("p, pre, blockquote").length;
-  if (controls >= 3 && controls > sourceParagraphs) {
+  if (controlHeavyPage) {
     score -= 15;
     reasons.push("control_heavy_page");
   }
 
   const extractedLinks = extractedDocument.querySelectorAll("a").length;
-  if (extractedLinks >= 8 && substantiveBlocks <= 1) {
+  // Don't penalize single-block abstracts (e.g. academic paper pages) that
+  // have low link density alongside author/citation links.
+  if (
+    extractedLinks >= 8 &&
+    (substantiveBlocks === 0 || (substantiveBlocks === 1 && linkDensity > 0.12))
+  ) {
     score -= 20;
     reasons.push("link_collection");
   }
 
-  if (hasSearchUrlSignal(url) && !articleMetadata) {
+  const searchPage = hasSearchUrlSignal(url) && !articleMetadata;
+  if (searchPage) {
     score -= 25;
     reasons.push("search_url");
   }
@@ -223,7 +285,8 @@ export function assessReaderView(
     reasons.push("low_sentence_density");
   }
 
-  if (isProbablyReaderable(sourceDocument)) {
+  const probablyReaderable = isProbablyReaderable(sourceDocument);
+  if (probablyReaderable) {
     score += 10;
     reasons.push("probably_readerable");
   } else {
@@ -231,10 +294,18 @@ export function assessReaderView(
     reasons.push("probably_not_readerable");
   }
 
-  // A homepage can contain a large amount of polished marketing copy while
-  // still lacking a coherent standalone document. Without explicit article
-  // metadata, require the user to opt into Reader View.
-  if (rootPage) {
+  // A homepage, search results page, or block-less portal/card page can have
+  // lots of extracted text without forming a coherent standalone document.
+  // Require the user to opt into Reader View instead of auto-selecting it.
+  if (searchPage) {
+    score = Math.min(score, 50);
+  }
+  if (
+    rootPage ||
+    (substantiveBlocks === 0 &&
+      !hasLongPreformattedBlock &&
+      !probablyReaderable)
+  ) {
     score = Math.min(score, 60);
   }
 
