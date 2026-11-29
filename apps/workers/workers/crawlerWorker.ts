@@ -26,7 +26,6 @@ import type { MimeBuffer } from "data-uri-to-buffer";
 import { and, eq, sql } from "drizzle-orm";
 
 import type { AssetMetadata, ZCrawlLinkRequest } from "@karakeep/shared-server";
-import type { ZReaderViewReason } from "@karakeep/shared/types/bookmarks";
 import { db } from "@karakeep/db";
 import {
   assets,
@@ -73,7 +72,7 @@ import { BookmarkTypes } from "@karakeep/shared/types/bookmarks";
 import { WebhooksService } from "@karakeep/trpc/models/webhooks.service";
 
 import type { CrawlContext, Crawler, UrlProbeResult } from "./crawler/common";
-import type { ParseSubprocessOutput } from "./utils/parseHtmlSubprocessIpc";
+import type { ParseSubprocessOutput } from "./utils/html/parseHtmlSubprocessIpc";
 import { CAPTURED_ASSETS, crawlLogger, span, traced } from "./crawler/common";
 import { localCrawler } from "./crawler/localCrawler";
 import { remoteCrawler } from "./crawler/remoteCrawler";
@@ -95,9 +94,14 @@ import {
 } from "./utils/crawlerUtils";
 import {
   extractHtmlTitle,
+  isHumanOnlyInterstitial,
   isLikelyChallengePage,
+} from "./utils/html/interstitials";
+import {
+  isDeepPathRedirectedToRoot,
   resolveMetadata,
-} from "./utils/metadataResolver";
+} from "./utils/html/metadataResolver";
+import { applyChallengePageAssessment } from "./utils/html/readerViewAssessment";
 
 const crawler: Crawler = serverConfig.sandbox.url
   ? remoteCrawler
@@ -768,6 +772,10 @@ const crawlAndParseUrl = traced(
     });
     const renderBlocked =
       shouldRetryCrawlStatusCode(statusCode) || renderIsChallengePage;
+    const renderRedirectedToRoot = isDeepPathRedirectedToRoot(
+      ctx.url,
+      browserUrl,
+    );
     addLogFields<"crawlerWorker.run">({
       "crawler.render_blocked": renderBlocked,
     });
@@ -775,14 +783,20 @@ const crawlAndParseUrl = traced(
       log.info(
         `The rendered page looks blocked (status ${statusCode}); preferring preflight probe metadata.`,
       );
+    } else if (renderRedirectedToRoot && probeMetadata) {
+      log.info(
+        `The rendered page redirected to the site root; preferring preflight probe metadata.`,
+      );
     }
-    const meta = resolveMetadata(renderMeta, probeMetadata, renderBlocked);
-    const readerViewReasons: ZReaderViewReason[] | null = readerViewAssessment
-      ? renderIsChallengePage &&
-        !readerViewAssessment.reasons.includes("challenge_page")
-        ? [...readerViewAssessment.reasons, "challenge_page"]
-        : readerViewAssessment.reasons
-      : null;
+    const meta = resolveMetadata(
+      renderMeta,
+      probeMetadata,
+      renderBlocked || renderRedirectedToRoot,
+    );
+    const finalReaderViewAssessment = applyChallengePageAssessment(
+      readerViewAssessment,
+      renderIsChallengePage,
+    );
 
     const parseDate = (date: string | null | undefined) => {
       if (!date) {
@@ -864,11 +878,11 @@ const crawlAndParseUrl = traced(
             htmlContentAssetInfo.result === "stored"
               ? htmlContentAssetInfo.assetId
               : null,
-          readerViewStatus: readerViewAssessment?.status ?? null,
-          readerViewScore: readerViewAssessment?.score ?? null,
-          readerViewReasons,
+          readerViewStatus: finalReaderViewAssessment?.status ?? null,
+          readerViewScore: finalReaderViewAssessment?.score ?? null,
+          readerViewReasons: finalReaderViewAssessment?.reasons ?? null,
           readerViewClassifierVersion:
-            readerViewAssessment?.classifierVersion ?? null,
+            finalReaderViewAssessment?.classifierVersion ?? null,
         })
         .where(eq(bookmarkLinks.id, bookmarkId))
         .run();
@@ -1031,11 +1045,24 @@ const storeOfflineCopies = traced(
 
     // Unlike a regular crawl, there's nothing worth keeping from a blocked
     // page, and storing it would replace a good copy from an earlier capture.
+    const pageTitle = extractHtmlTitle(page.htmlContent);
+    if (
+      !shouldRetryCrawlStatusCode(page.statusCode) &&
+      isHumanOnlyInterstitial(pageTitle, page.htmlContent)
+    ) {
+      // Consent walls and human-solved verification interstitials are
+      // deterministic for a given egress IP/region, so retrying won't clear
+      // them. Leave any existing offline copies untouched without burning retries.
+      log.warn(
+        `The page returned a human-only interstitial ("${pageTitle}"); skipping offline copy capture without retrying.`,
+      );
+      return;
+    }
     if (
       shouldRetryCrawlStatusCode(page.statusCode) ||
       isLikelyChallengePage({
         // The page isn't parsed, so read the title straight from the html.
-        title: extractHtmlTitle(page.htmlContent),
+        title: pageTitle,
         htmlContent: page.htmlContent,
       })
     ) {

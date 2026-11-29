@@ -1,17 +1,7 @@
 import metascraper from "metascraper";
-import { describe, expect, test, vi } from "vitest";
+import { describe, expect, test } from "vitest";
 
-vi.mock("../network", () => ({
-  getRandomProxy: vi.fn((proxies: string[]) => proxies[0]),
-}));
-
-vi.mock("@karakeep/shared/config", () => ({
-  default: {
-    proxy: {},
-  },
-}));
-
-import metascraperSafeFavicon from "./metascraper-safe-favicon";
+import metascraperSafeFavicon from "./metascraperSafeFavicon";
 
 describe("metascraperSafeFavicon", () => {
   test("returns favicon candidates discovered by the upstream plugin without fetching them", async () => {

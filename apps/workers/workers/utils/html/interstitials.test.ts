@@ -2,79 +2,10 @@ import { describe, expect, it } from "vitest";
 
 import {
   extractHtmlTitle,
+  isHumanOnlyInterstitial,
   isLikelyChallengePage,
   isWaitableChallenge,
-  resolveMetadata,
-} from "./metadataResolver";
-
-function meta(fields: Record<string, string | null | undefined>) {
-  return {
-    title: null,
-    description: null,
-    image: null,
-    logo: null,
-    author: null,
-    publisher: null,
-    datePublished: null,
-    dateModified: null,
-    ...fields,
-  };
-}
-
-describe("resolveMetadata", () => {
-  it("returns render metadata untouched when there is no probe metadata", () => {
-    const render = meta({ title: "Render Title" });
-    expect(resolveMetadata(render, null, false)).toBe(render);
-    expect(resolveMetadata(render, null, true)).toBe(render);
-  });
-
-  it("prefers render values and fills gaps from the probe on a healthy render", () => {
-    const resolved = resolveMetadata(
-      meta({ title: "Render Title", image: null }),
-      meta({ title: "Probe Title", image: "https://example.com/probe.png" }),
-      false,
-    );
-    expect(resolved.title).toBe("Render Title");
-    expect(resolved.image).toBe("https://example.com/probe.png");
-  });
-
-  it("prefers probe values and fills gaps from the render on a blocked render", () => {
-    const resolved = resolveMetadata(
-      meta({ title: "Just a moment...", author: "Render Author" }),
-      meta({ title: "Probe Title", author: null }),
-      true,
-    );
-    expect(resolved.title).toBe("Probe Title");
-    expect(resolved.author).toBe("Render Author");
-  });
-
-  it("treats empty strings as missing", () => {
-    const resolved = resolveMetadata(
-      meta({ title: "", description: "" }),
-      meta({ title: "Probe Title" }),
-      false,
-    );
-    expect(resolved.title).toBe("Probe Title");
-    expect(resolved.description).toBeNull();
-  });
-
-  it("preserves extra fields from the render metadata", () => {
-    const resolved = resolveMetadata(
-      meta({ title: "Render Title", lang: "en" }),
-      meta({ title: "Probe Title" }),
-      false,
-    );
-    expect(resolved.lang).toBe("en");
-  });
-
-  it("does not mutate its inputs", () => {
-    const render = meta({ title: null });
-    const probe = meta({ title: "Probe Title" });
-    resolveMetadata(render, probe, false);
-    expect(render.title).toBeNull();
-    expect(probe.title).toBe("Probe Title");
-  });
-});
+} from "./interstitials";
 
 describe("isLikelyChallengePage", () => {
   it("detects known challenge-page titles regardless of case and whitespace", () => {
@@ -86,6 +17,16 @@ describe("isLikelyChallengePage", () => {
     expect(isLikelyChallengePage({ title: "Access Denied" })).toBe(true);
     expect(isLikelyChallengePage({ title: "Robot Check" })).toBe(true);
     expect(isLikelyChallengePage({ title: "Robot or human?" })).toBe(true);
+    expect(
+      isLikelyChallengePage({ title: "Reddit - Prove your humanity" }),
+    ).toBe(true);
+    expect(
+      isLikelyChallengePage({ title: "Before you continue to YouTube" }),
+    ).toBe(true);
+    expect(
+      isLikelyChallengePage({ title: "Before you continue to Google" }),
+    ).toBe(true);
+    expect(isLikelyChallengePage({ title: "安全验证 - 知乎" })).toBe(true);
   });
 
   it("does not match challenge titles as substrings of real titles", () => {
@@ -197,6 +138,25 @@ describe("isWaitableChallenge", () => {
         "<html><body><script>var dd={'rt':'c','cid':'x','host':'geo.captcha-delivery.com'}</script></body></html>",
       ),
     ).toBe(false);
+  });
+
+  it("doesn't wait on human-solved verification or consent interstitials", () => {
+    for (const title of [
+      "Reddit - Prove your humanity",
+      "Log in or sign up to view",
+      "Before you continue to YouTube",
+      "安全验证 - 知乎",
+    ]) {
+      expect(isHumanOnlyInterstitial(title)).toBe(true);
+      expect(
+        isWaitableChallenge(title, `<html><title>${title}</title></html>`),
+      ).toBe(false);
+    }
+    const wechatCaptcha =
+      "<html><title>微信公众平台</title><body>当前环境异常，完成验证后即可继续访问。</body></html>";
+    expect(isHumanOnlyInterstitial("微信公众平台", wechatCaptcha)).toBe(true);
+    expect(isWaitableChallenge("微信公众平台", wechatCaptcha)).toBe(false);
+    expect(isHumanOnlyInterstitial("Just a moment...")).toBe(false);
   });
 
   it("doesn't wait on regular pages", () => {
